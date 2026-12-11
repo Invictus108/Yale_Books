@@ -109,10 +109,13 @@ def create_app():
     # flavour - postgres://, postgresql://, postgresql+psycopg:// (psycopg 3, which
     # Coolify/Neon-style URLs often use) - to the psycopg2 driver, or the worker
     # dies on boot with "No module named 'psycopg'".
-    for prefix in ("postgres://", "postgresql+psycopg://", "postgresql+psycopg3://"):
-        if database_url.startswith(prefix):
-            database_url = "postgresql+psycopg2://" + database_url[len(prefix):]
-            break
+    # The driver must be named explicitly: SQLAlchemy 2.1 made psycopg 3 the
+    # default for a bare postgresql:// URL, so leaving it implicit breaks as soon
+    # as pip resolves a newer SQLAlchemy in the image.
+    database_url = database_url.strip().strip('"').strip("'")
+    scheme, sep, rest = database_url.partition("://")
+    if sep and scheme.split("+")[0] in ("postgres", "postgresql"):
+        database_url = "postgresql+psycopg2://" + rest
     app.config["SQLALCHEMY_DATABASE_URI"] = database_url
     app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
