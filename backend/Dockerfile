@@ -16,6 +16,13 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
+# Coolify runs its health check (Health Check Path = /healthz) with curl or wget
+# *inside* the container. python:*-slim ships neither, so without this every
+# health check fails and Coolify kills/rolls back the container.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
@@ -26,9 +33,9 @@ COPY . .
 # and accept a slow (or failing) first embedding request instead.
 RUN python -c "from embeddings import get_model; get_model()"
 
-# CAS is unavailable, so the NetID demo login is the default for this
-# deployment. Set DEMO_LOGIN=false in Coolify once CAS works again.
-ENV DEMO_LOGIN=true
+# Username + password login is always available. The passwordless NetID demo
+# login stays off: set DEMO_LOGIN=true in Coolify only for a throwaway demo.
+ENV DEMO_LOGIN=false
 
 ENV PORT=3000
 EXPOSE 3000

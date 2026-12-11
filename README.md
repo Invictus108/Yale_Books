@@ -27,8 +27,10 @@ Coolify settings:
 | Health Check Path | `/healthz` |
 
 Environment variables: `DATABASE_URL`, `SESSION_SECRET`, `ORIGIN=https://your-domain`,
-`FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`. `DEMO_LOGIN` defaults to `true` in the
-image while CAS is down; set it to `false` in Coolify to restore CAS-only login.
+`FILEBASE_ACCESS_KEY`, `FILEBASE_SECRET_KEY`. Users sign in with a username and
+password (`/api/register`, `/api/password_login`); CAS stays available as an option.
+`DEMO_LOGIN` (passwordless NetID login) is `false` by default; never enable it on a
+real deployment, since it bypasses passwords for accounts that do not have one.
 
 Because the build context is `backend/`, the frontend cannot be built inside the
 image. **Rebuild it before any deploy carrying UI changes:**

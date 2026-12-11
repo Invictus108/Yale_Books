@@ -59,6 +59,8 @@ class User(db.Model):
     following_count = db.Column(db.Integer, default=0)
     bio = db.Column(db.String(), default="")
     embedding = db.Column(Vector(384))
+    # NULL for accounts created via CAS/demo login; set by username+password signup
+    password_hash = db.Column(db.String(255))
 
     reviews = db.relationship("Review", back_populates="user")
 

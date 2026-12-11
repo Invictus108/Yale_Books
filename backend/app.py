@@ -6,6 +6,7 @@ import re
 from urllib.parse import urlencode
 from flask_cors import CORS
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import generate_password_hash, check_password_hash
 from extensions import db
 from dotenv import load_dotenv
 from embeddings import get_model
@@ -104,8 +105,14 @@ def create_app():
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         raise RuntimeError("DATABASE_URL must be set to a PostgreSQL connection URL")
-    if database_url.startswith("postgres://"):
-        database_url = database_url.replace("postgres://", "postgresql://", 1)
+    # Only psycopg2 is installed (requirements.txt). Normalise every Postgres URL
+    # flavour - postgres://, postgresql://, postgresql+psycopg:// (psycopg 3, which
+    # Coolify/Neon-style URLs often use) - to the psycopg2 driver, or the worker
+    # dies on boot with "No module named 'psycopg'".
+    for prefix in ("postgres://", "postgresql+psycopg://", "postgresql+psycopg3://"):
+        if database_url.startswith(prefix):
+            database_url = "postgresql+psycopg2://" + database_url[len(prefix):]
+            break
     app.config["SQLALCHEMY_DATABASE_URI"] = database_url
     app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
@@ -144,6 +151,13 @@ def create_app():
             db.session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
             db.session.commit()
         db.create_all()
+        # create_all() never alters an existing table, so add the password
+        # column to databases created before password login existed.
+        if db.engine.dialect.name == "postgresql":
+            db.session.execute(text(
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255)"
+            ))
+            db.session.commit()
     
     return app
 
@@ -375,6 +389,20 @@ def user_id_or_404(netid):
     return user_or_404(netid).id
 
 
+def acting_user(netid):
+    """The user a write request acts as - which must be the logged-in user.
+
+    The frontend sends its own netid in the body; without this check anyone
+    could post reviews, follow, or edit a bio as any other user.
+    """
+    current = session.get("netid")
+    if not current:
+        abort(401, description="Not logged in")
+    if netid and netid != current:
+        abort(403, description="You can only act as yourself")
+    return user_or_404(current)
+
+
 def int_arg(name, required=True, default=None):
     """Parse an int query arg without turning a bad value into a 500."""
     raw = request.args.get(name)
@@ -447,14 +475,77 @@ def demo_login():
     if not re.fullmatch(r"[a-z0-9]{2,20}", netid):
         return {"error": "That does not look like a NetID (letters and numbers only)"}, 400
 
+    # a password-protected account must not be enterable without its password
+    existing = User.query.filter_by(netid=netid).first()
+    if existing is not None and existing.password_hash:
+        return {"error": "This account has a password. Sign in with it instead."}, 403
+
     add_new_user(netid)
 
     # Store NetID in session, exactly like the CAS callback does
+    session.clear()
     session["netid"] = netid
 
     if request.method == "GET":
         return redirect("/")
     return {"netid": netid}
+
+
+USERNAME_RE = re.compile(r"[a-z0-9_.-]{2,32}")
+MIN_PASSWORD_LENGTH = 8
+
+
+def _credentials():
+    data = json_body()
+    username = data.get("username")
+    password = data.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        abort(400, description="Username and password are required")
+    return username.strip().lower(), password
+
+
+# username + password accounts, the alternative to Yale CAS
+@app.route("/api/register", methods=["POST"])
+def register():
+    username, password = _credentials()
+    if not USERNAME_RE.fullmatch(username):
+        return {"error": "Username must be 2-32 characters: letters, numbers, . _ -"}, 400
+    if len(password) < MIN_PASSWORD_LENGTH:
+        return {"error": f"Password must be at least {MIN_PASSWORD_LENGTH} characters"}, 400
+    if len(password) > 256:
+        return {"error": "Password is too long"}, 400
+
+    user = User.query.filter_by(netid=username).first()
+    if user is not None and user.password_hash:
+        return {"error": "That username is taken"}, 409
+
+    if user is None:
+        user = User(netid=username, reputation=0, embedding=np.zeros(EMBEDDING_DIM))
+        db.session.add(user)
+    # else: an existing passwordless (CAS/demo) account is claimed by setting one
+    user.password_hash = generate_password_hash(password)
+    try:
+        db.session.commit()
+    except IntegrityError:  # someone registered the same name concurrently
+        db.session.rollback()
+        return {"error": "That username is taken"}, 409
+
+    session.clear()
+    session["netid"] = username
+    return {"netid": username}
+
+
+@app.route("/api/password_login", methods=["POST"])
+def password_login():
+    username, password = _credentials()
+    user = User.query.filter_by(netid=username).first()
+    # same message either way so usernames cannot be probed
+    if user is None or not user.password_hash or not check_password_hash(user.password_hash, password):
+        return {"error": "Incorrect username or password"}, 401
+
+    session.clear()
+    session["netid"] = username
+    return {"netid": username}
 
 # redirect to login
 @app.route("/login")
@@ -485,6 +576,7 @@ def login_callback():
     add_new_user(netid)
 
     # Store NetID in session
+    session.clear()
     session["netid"] = netid
 
     return redirect("/")
@@ -595,6 +687,13 @@ def add_book():
     # Basic validation (all required)
     if not all([title, date_published, blurb, length, link, authors_raw, genres_raw]):
         return {"error": "Missing required fields"}, 400
+    try:
+        length = int(length)
+    except ValueError:
+        return {"error": "Length must be a whole number"}, 400
+
+    # check who is adding it before uploading anything
+    user = acting_user(request.form.get("netid"))
 
     # make sure books isnt already in database
     book = Books.query.filter_by(title=title).first()
@@ -619,7 +718,7 @@ def add_book():
         date_published=date_published,
         blurb=blurb,
         embedding=embedding,
-        length=int(length),
+        length=length,
         link=link,
         cover_url=cover_url,
     )
@@ -636,7 +735,6 @@ def add_book():
         book.genres.append(get_or_create(Genre, genre=name))
 
     # increment user reputation by 10
-    user = user_or_404(request.form.get("netid"))
     user.reputation = (user.reputation or 0) + 10
 
     # single commit: either the whole book lands or none of it does
@@ -701,7 +799,7 @@ def is_friend():
 def follow():
     data = json_body()
     user1 = body_int(data, "followee")
-    user2 = user_id_or_404(data.get("follower"))
+    user2 = acting_user(data.get("follower")).id
 
     if user1 == user2:
         return {"error": "You cannot follow yourself"}, 400
@@ -721,7 +819,7 @@ def follow():
 def unfollow():
     data = json_body()
     user1 = body_int(data, "followee")
-    user2 = user_id_or_404(data.get("follower"))
+    user2 = acting_user(data.get("follower")).id
 
     if user1 == user2:
         return {"error": "You cannot unfollow yourself"}, 400
@@ -744,7 +842,7 @@ def get_followers():
     followers = Follow.query.filter_by(followee_id=user).all()
 
     return {
-        "followers": [f.to_dict() for f in followers]
+        "followers": [f.follower.to_dict() for f in followers]
     }
 
 @app.route("/api/get_following")
@@ -756,7 +854,7 @@ def get_following():
     following = Follow.query.filter_by(follower_id=user).all()
 
     return {
-        "following": [f.to_dict() for f in following]
+        "following": [f.followee.to_dict() for f in following]
     }
 
 @app.route("/api/check_if_read")
@@ -777,7 +875,7 @@ def check_if_read():
 def add_to_read():
     data = json_body()
     book = body_int(data, "book")
-    user = user_id_or_404(data.get("user"))
+    user = acting_user(data.get("user")).id
     or_404(Books.query.filter_by(id=book).first(), "Book")
 
     # unique on (user_id, book_id): adding twice must be a no-op, not a 500
@@ -790,7 +888,7 @@ def add_to_read():
 def remove_from_read():
     data = json_body()
     book = body_int(data, "book")
-    user = user_id_or_404(data.get("user"))
+    user = acting_user(data.get("user")).id
 
     already_read = AlreadyRead.query.filter_by(user_id=user, book_id=book).first()
     if already_read is not None:  # already removed - treat as success
@@ -816,7 +914,7 @@ def check_if_wishlist():
 def add_to_wishlist():
     data = json_body()
     book = body_int(data, "book")
-    user = user_id_or_404(data.get("user"))
+    user = acting_user(data.get("user")).id
     or_404(Books.query.filter_by(id=book).first(), "Book")
 
     # unique on (user_id, book_id): adding twice must be a no-op, not a 500
@@ -829,7 +927,7 @@ def add_to_wishlist():
 def remove_from_wishlist():
     data = json_body()
     book = body_int(data, "book")
-    user = user_id_or_404(data.get("user"))
+    user = acting_user(data.get("user")).id
 
     already_read = Wishlist.query.filter_by(user_id=user, book_id=book).first()
     if already_read is not None:  # already removed - treat as success
@@ -897,7 +995,7 @@ def add_review():
     rating = body_int(data, "rating", minimum=1, maximum=5)
     review_text = body_str(data, "review", required=True, max_length=5000)
 
-    user = user_or_404(data.get("user"))
+    user = acting_user(data.get("user"))
     book = or_404(Books.query.filter_by(id=book_id).first(), "Book")
 
     # one review per user per book
@@ -919,7 +1017,7 @@ def add_review():
 @app.route("/api/update_bio", methods=["POST"])
 def update_bio():
     data = json_body()
-    user = user_or_404(data.get("user"))
+    user = acting_user(data.get("user"))
     user.bio = body_str(data, "bio", required=False, max_length=2000)
 
     rebuild_user_embedding(user)
@@ -933,6 +1031,8 @@ def delete_review():
     review_id = body_int(data, "id")
 
     review = or_404(Review.query.filter_by(id=review_id).first(), "Review")
+    if review.user_id != acting_user(None).id:
+        abort(403, description="You can only delete your own reviews")
     book = Books.query.filter_by(id=review.book_id).first()
 
     db.session.delete(review)
@@ -1156,7 +1256,7 @@ def search_books():
         ).group_by(Books.id)
 
         # require that book contains ALL selected genres
-        query = query.having(func.count(genre_to_books.c.genre_id) == len(genre_ids))
+        query = query.having(func.count(func.distinct(genre_to_books.c.genre_id)) == len(set(genre_ids)))
 
     
     # following filter
@@ -1206,11 +1306,8 @@ def search_books():
 def get_recommendations():
     limit = 200
     user_netid = request.args.get("user")
-    user = User.query.filter_by(netid=user_netid).first()
+    user = user_or_404(user_netid)
     user_id = user.id
-
-    if not user_id:
-        return {"error": "User not found"}, 404
 
     excluded_books = set()
 
@@ -1254,7 +1351,7 @@ def get_recommendations():
     )
 
     # Convert row objects → list of vectors
-    past_vectors = [row[0] for row in past_good]
+    past_vectors = [row[0] for row in past_good if row[0] is not None]
 
     # If no good reviews at all, fall back to zero vector
     if len(past_vectors) == 0:
@@ -1268,7 +1365,7 @@ def get_recommendations():
     w_bio = 1 - w_books    
 
     # get bio vector
-    if user.bio != "":
+    if user.bio and user.bio.strip():
         bio_vec = get_model().encode(user.bio).astype('float')
     else:
         bio_vec = None
